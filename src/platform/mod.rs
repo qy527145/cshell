@@ -201,6 +201,89 @@ pub fn strip_verbatim(path: &Path) -> std::path::PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// 文件占用
+// ---------------------------------------------------------------------------
+
+/// 一个正占用着文件的进程。
+#[derive(Debug, Clone)]
+pub struct Locker {
+    pub pid: u32,
+    /// 给人看的名字（窗口标题或可执行文件名）
+    pub name: String,
+    pub kind: LockerKind,
+    /// 进程创建时间。结束进程前要拿它核对，防止 PID 已被复用 ——
+    /// 从查询到用户点「是」之间可能隔了好几分钟。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) start_time: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockerKind {
+    /// 普通应用，可以结束
+    App,
+    /// 资源管理器：可以结束，系统会自动把它拉起来
+    Explorer,
+    /// 系统服务或关键进程：不替用户结束，结束了可能让系统不稳定
+    System,
+}
+
+impl Locker {
+    pub fn killable(&self) -> bool {
+        self.kind != LockerKind::System
+    }
+}
+
+/// 查出哪些进程正占用着 `paths` 里的文件。
+///
+/// 只有 Windows 会因为「文件被别的进程打开着」而拒绝删除/读取/改名，
+/// 实现走 Restart Manager。Unix 上打开着的文件照样能删能改名，没有这个问题，
+/// 恒返回空。
+pub fn find_lockers(paths: &[std::path::PathBuf]) -> io::Result<Vec<Locker>> {
+    #[cfg(windows)]
+    {
+        imp::find_lockers(paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        Ok(Vec::new())
+    }
+}
+
+/// 强制结束一个占用进程，并等它真正退出（句柄随之释放）。
+pub fn kill_locker(locker: &Locker) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        imp::kill_locker(locker)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = locker;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "仅 Windows 支持",
+        ))
+    }
+}
+
+/// 这个错误**可能**是文件/目录被别的进程占用造成的吗？
+///
+/// 只是个粗筛：Windows 上 `ERROR_ACCESS_DENIED` 也可能是真的没权限，
+/// 是否真被占用以 [`find_lockers`] 的结果为准。
+pub fn may_be_locked(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+        matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 卷信息
 // ---------------------------------------------------------------------------
 

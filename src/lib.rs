@@ -18,6 +18,7 @@ pub mod link;
 pub mod migrate;
 pub mod plan;
 pub mod platform;
+pub mod prompt;
 pub mod safety;
 pub mod volume;
 

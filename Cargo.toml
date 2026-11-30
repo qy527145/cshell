@@ -49,6 +49,8 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_RestartManager",
+    "Win32_System_Threading",
     "Wdk_Storage_FileSystem",
 ] }
 

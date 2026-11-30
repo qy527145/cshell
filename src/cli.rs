@@ -94,6 +94,11 @@ pub struct MoveArgs {
     /// 当 source 本身已是链接时报错退出，而不是穿透到真实目录
     #[arg(long, action = ArgAction::SetTrue)]
     pub no_follow_link: bool,
+
+    /// 所有确认一律答「是」：续传上次未完成的迁移、结束占用文件的程序（Windows）。
+    /// 非交互环境（脚本、管道）下不加它，这些情况会直接报错退出
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -195,7 +200,8 @@ fn render_error(e: &Error) {
         Error::PartialFailure { failures, .. } => {
             eprintln!(
                 "\n⚠️  数据已经全部就位于目标位置，但源目录没有清理干净。\n\
-                 请手动检查残留，然后删除它。`cshl list` 可查看本次迁移的记录。"
+                 关闭占用这些文件的程序后，重新运行同一条命令即可接着完成迁移\
+                 （清理残留并建立链接）。`cshl list` 可查看本次迁移的记录。"
             );
             print_failures(failures);
         }

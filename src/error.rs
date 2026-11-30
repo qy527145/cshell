@@ -46,6 +46,8 @@ pub enum Error {
     },
     /// 台账损坏或找不到对应记录
     Ledger(String),
+    /// 需要用户确认的地方用户说了「不」，或者没法问（非交互环境）
+    Cancelled(String),
 }
 
 /// 单个文件/目录的失败记录
@@ -54,6 +56,20 @@ pub struct FailedItem {
     pub path: PathBuf,
     pub error: String,
     pub is_dir: bool,
+    /// 失败原因看起来像是「被别的进程占用」（Windows 的共享冲突等）。
+    /// 编排层据此决定要不要去查占用进程、问用户要不要结束它们。
+    pub locked: bool,
+}
+
+impl FailedItem {
+    pub fn from_io(path: PathBuf, e: &io::Error, is_dir: bool) -> Self {
+        FailedItem {
+            path,
+            error: e.to_string(),
+            is_dir,
+            locked: crate::platform::may_be_locked(e),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -93,6 +109,7 @@ impl fmt::Display for Error {
                 failed, total
             ),
             Error::Ledger(msg) => write!(f, "台账错误: {}", msg),
+            Error::Cancelled(msg) => write!(f, "已取消: {}", msg),
         }
     }
 }
@@ -152,7 +169,8 @@ impl Error {
             Error::InvalidPath { .. }
             | Error::Unsafe { .. }
             | Error::InsufficientSpace { .. }
-            | Error::Ledger(_) => 1,
+            | Error::Ledger(_)
+            | Error::Cancelled(_) => 1,
             Error::Io { .. } | Error::Aborted { .. } => 2,
             Error::PartialFailure { .. } => 3,
         }

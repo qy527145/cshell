@@ -38,7 +38,7 @@ pub struct SymlinkItem {
 }
 
 /// 完整的迁移计划。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Plan {
     /// 所有子目录的相对路径，**按深度升序**排列。
     /// 按这个顺序建目录就能保证父目录总是先于子目录存在。

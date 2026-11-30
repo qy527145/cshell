@@ -437,6 +437,169 @@ fn posix_delete(
 }
 
 // ---------------------------------------------------------------------------
+// 文件占用（Restart Manager）
+// ---------------------------------------------------------------------------
+
+/// 用 Restart Manager 查出占用这些文件的进程。
+///
+/// 这是资源管理器「文件正在使用」对话框背后的同一套 API，不需要管理员权限。
+/// 局限：它只认**文件**上的句柄；某进程把工作目录设在源目录里这类「占着目录」
+/// 的情况查不出来，那时只能返回空列表，由上层提示用户自行关闭程序。
+pub fn find_lockers(paths: &[PathBuf]) -> io::Result<Vec<super::Locker>> {
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::RestartManager::{
+        RmCritical, RmEndSession, RmExplorer, RmGetList, RmRegisterResources, RmService,
+        RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO,
+    };
+
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut session = 0u32;
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    let rc = unsafe { RmStartSession(&mut session, None, windows::core::PWSTR(key.as_mut_ptr())) };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+    struct Session(u32);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RmEndSession(self.0);
+            }
+        }
+    }
+    let _session = Session(session);
+
+    // RM 要的是普通 DOS 路径，不能带 \\?\ 前缀
+    let wides: Vec<Vec<u16>> = paths
+        .iter()
+        .map(|p| {
+            strip_verbatim(p)
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        })
+        .collect();
+    let ptrs: Vec<PCWSTR> = wides.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+
+    let rc = unsafe { RmRegisterResources(session, Some(&ptrs), None, None) };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+
+    // 两段式：先问要多大，再取。两次调用之间可能又冒出新的占用者，所以循环。
+    let mut infos: Vec<RM_PROCESS_INFO> = Vec::new();
+    loop {
+        let mut needed = 0u32;
+        let mut count = infos.len() as u32;
+        let mut reasons = 0u32;
+        let rc = unsafe {
+            RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                if infos.is_empty() {
+                    None
+                } else {
+                    Some(infos.as_mut_ptr())
+                },
+                &mut reasons,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            infos.truncate(count as usize);
+            break;
+        }
+        if rc == ERROR_MORE_DATA {
+            infos = vec![RM_PROCESS_INFO::default(); needed as usize + 4];
+            continue;
+        }
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+
+    let mut out: Vec<super::Locker> = Vec::new();
+    for info in &infos {
+        let pid = info.Process.dwProcessId;
+        // 别把自己算进去（比如扫描时自己还开着某个句柄）
+        if pid == std::process::id() || out.iter().any(|l| l.pid == pid) {
+            continue;
+        }
+        let kind = match info.ApplicationType {
+            t if t == RmService || t == RmCritical => super::LockerKind::System,
+            t if t == RmExplorer => super::LockerKind::Explorer,
+            _ => super::LockerKind::App,
+        };
+        let mut name = wide_to_os_string(&info.strAppName)
+            .to_string_lossy()
+            .into_owned();
+        if name.is_empty() {
+            name = format!("PID {pid}");
+        }
+        let ft = info.Process.ProcessStartTime;
+        out.push(super::Locker {
+            pid,
+            name,
+            kind,
+            start_time: ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64,
+        });
+    }
+    Ok(out)
+}
+
+/// 结束占用进程，并等它真正退出 —— 进程退出时内核才会关掉它的句柄。
+pub fn kill_locker(locker: &super::Locker) -> io::Result<()> {
+    use windows::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            locker.pid,
+        )
+    }
+    .map_err(win_err)?;
+    struct H(HANDLE);
+    impl Drop for H {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) }.ok();
+        }
+    }
+    let _guard = H(handle);
+
+    // 核对创建时间：PID 可能已被另一个毫不相干的进程复用
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
+        .map_err(win_err)?;
+    let start = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    if locker.start_time != 0 && start != locker.start_time {
+        // 原进程早已退出，这个 PID 现在属于别人 —— 什么都不做就是对的
+        return Ok(());
+    }
+
+    unsafe { TerminateProcess(handle, 1) }.map_err(win_err)?;
+
+    if unsafe { WaitForSingleObject(handle, 10_000) } != WAIT_OBJECT_0 {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "已发出结束指令，但进程 10 秒内没有退出",
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // 卷信息
 // ---------------------------------------------------------------------------
 

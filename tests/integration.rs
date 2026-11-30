@@ -9,17 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// 被测的 `cshl` 二进制。
+///
+/// 用 cargo 注入的 `CARGO_BIN_EXE_cshl`，而不是从测试二进制的位置往上推 ——
+/// 新版 cargo 把测试产物挪进了 `target/<profile>/build/...`，推出来的路径是错的。
+/// 这个变量还会让 cargo 在跑集成测试前自动把 cshl 构建好。
 fn cshl() -> Command {
-    let mut exe = std::env::current_exe().expect("拿不到测试二进制路径");
-    exe.pop(); // deps/
-    exe.pop(); // debug/
-    exe.push(format!("cshl{}", std::env::consts::EXE_SUFFIX)); // Windows 上是 cshl.exe
-    assert!(
-        exe.exists(),
-        "找不到 cshl 二进制（{}）。先跑 cargo build。",
-        exe.display()
-    );
-
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_cshl"));
     let mut cmd = Command::new(exe);
     // 台账隔离到临时目录，绝不碰用户真实的 ~/.cshell
     cmd.env("CSHELL_HOME", ledger_home());
@@ -746,6 +741,233 @@ fn ledger_key_is_stable_across_equivalent_paths() {
         "还原后应是真实目录"
     );
     assert!(!dst.exists());
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+// ---------------------------------------------------------------------------
+// 续传：上次迁移被打断（如删源时文件被占用、进程被强杀）
+// ---------------------------------------------------------------------------
+
+/// 用一个独立的台账目录跑 cshl。续传测试要手工伪造 inflight 记录，
+/// 不能和其他并行跑的测试共用一份台账。
+fn cshl_with_home(home: &Path) -> Command {
+    let mut cmd = cshl();
+    cmd.env("CSHELL_HOME", home);
+    cmd
+}
+
+/// 台账键的形式：父目录解析掉符号链接，最后一段保留（同 `link::canonical_key`）。
+fn ledger_key(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p.parent().unwrap())
+        .unwrap()
+        .join(p.file_name().unwrap())
+}
+
+/// 伪造一条「迁移进行到一半」的台账记录。
+fn write_inflight_ledger(home: &Path, src: &Path, dst: &Path) {
+    std::fs::create_dir_all(home).unwrap();
+    let ledger = serde_json::json!({
+        "version": 1,
+        "entries": [{
+            "source": ledger_key(src),
+            "target": ledger_key(dst),
+            "link_kind": "",
+            "state": "inflight",
+            "moved_at": "2026-01-01 00:00:00",
+            "bytes": 0, "files": 0, "dirs": 0,
+        }]
+    });
+    std::fs::write(home.join("ledger.json"), ledger.to_string()).unwrap();
+}
+
+/// 模拟「删源删到一半被打断」：数据已完整在 dst，src 只剩一部分。
+/// 返回 dst 的指纹（续传完成后它应保持不变，除了被改写过的文件）。
+fn interrupted_during_cleanup(d: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let src = d.join("tree");
+    let dst = d.join("moved");
+    let home = d.join("home");
+    build_tree(&dst);
+    // 复制会保留 mtime —— 用 cp -p 语义造残留，让它和目标「一致」
+    std::fs::create_dir_all(src.join("a/b/c")).unwrap();
+    for rel in ["top.txt", "a/b/c/deep.bin"] {
+        std::fs::copy(dst.join(rel), src.join(rel)).unwrap();
+        let mtime = std::fs::metadata(dst.join(rel))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(src.join(rel))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+    write_inflight_ledger(&home, &src, &dst);
+    (src, dst, home)
+}
+
+#[test]
+fn resume_finishes_interrupted_migration() {
+    let d = workdir("resume");
+    let (src, dst, home) = interrupted_during_cleanup(&d);
+    let before = fingerprint(&dst);
+
+    let out = cshl_with_home(&home)
+        .arg("-q")
+        .arg("-y")
+        .arg(&src)
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "同一条命令重跑应接着完成迁移: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        std::fs::symlink_metadata(&src)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "残留清掉后原处应留下链接"
+    );
+    assert_eq!(fingerprint(&dst), before, "目标内容不该被动过");
+    assert_eq!(std::fs::read(src.join("a/mid.txt")).unwrap(), b"middle");
+
+    let out = cshl_with_home(&home)
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(json.contains("\"done\""), "台账应标记完成: {json}");
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn resume_syncs_leftovers_that_changed_after_interruption() {
+    // 中断后程序又往残留里写了东西 —— 那是最新的数据，不能被当成垃圾删掉
+    let d = workdir("resume_changed");
+    let (src, dst, home) = interrupted_during_cleanup(&d);
+    std::fs::write(src.join("top.txt"), b"written after crash").unwrap();
+    std::fs::write(src.join("brand_new.txt"), b"new").unwrap();
+
+    let out = cshl_with_home(&home)
+        .arg("-q")
+        .arg("-y")
+        .arg(&src)
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(
+        std::fs::read(dst.join("top.txt")).unwrap(),
+        b"written after crash"
+    );
+    assert_eq!(std::fs::read(dst.join("brand_new.txt")).unwrap(), b"new");
+    assert_eq!(std::fs::read(dst.join("a/mid.txt")).unwrap(), b"middle");
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn resume_needs_confirmation_when_not_interactive() {
+    // 测试里 stdin 不是终端：没有 -y 就不能擅自动手
+    let d = workdir("resume_noconfirm");
+    let (src, dst, home) = interrupted_during_cleanup(&d);
+    let src_before = fingerprint(&src);
+    let dst_before = fingerprint(&dst);
+
+    let out = cshl_with_home(&home).arg(&src).arg(&dst).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("-y"), "应提示加 -y: {stderr}");
+    assert!(
+        !stderr.contains("非空"),
+        "不该再报「目标非空」这种让人摸不着头脑的错: {stderr}"
+    );
+
+    assert_eq!(fingerprint(&src), src_before, "未确认时源处一点都不能动");
+    assert_eq!(fingerprint(&dst), dst_before, "未确认时目标一点都不能动");
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn resume_dry_run_changes_nothing() {
+    let d = workdir("resume_dry");
+    let (src, dst, home) = interrupted_during_cleanup(&d);
+    let src_before = fingerprint(&src);
+
+    let out = cshl_with_home(&home)
+        .arg("-n")
+        .arg(&src)
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("没有完成"), "预演应说明这是续传: {stdout}");
+    assert_eq!(fingerprint(&src), src_before);
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn resume_after_crash_during_copy_starts_over() {
+    // 断在复制阶段：目标还没出现，只有一个带旧 pid 的临时目录
+    let d = workdir("resume_copy");
+    let src = d.join("tree");
+    let dst = d.join("moved");
+    let home = d.join("home");
+    build_tree(&src);
+    let before = fingerprint(&src);
+    let stale = d.join(".moved.cshl-partial-999999");
+    std::fs::create_dir_all(stale.join("a")).unwrap();
+    std::fs::write(stale.join("top.txt"), b"half").unwrap();
+    write_inflight_ledger(&home, &src, &dst);
+
+    let out = cshl_with_home(&home)
+        .arg("-q")
+        .arg(&src)
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fingerprint(&dst), before);
+    assert!(!stale.exists(), "上次被强杀留下的临时目录应被清掉");
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn resume_refuses_a_different_target_when_data_is_elsewhere() {
+    // 数据大半已在旧目标里，换个目标迁移会把数据拆成两半
+    let d = workdir("resume_othertarget");
+    let (src, _dst, home) = interrupted_during_cleanup(&d);
+    let other = d.join("elsewhere");
+
+    let out = cshl_with_home(&home)
+        .arg("-y")
+        .arg(&src)
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("moved"), "应指出原来的目标: {stderr}");
+    assert!(!other.exists());
 
     std::fs::remove_dir_all(&d).ok();
 }

@@ -208,11 +208,7 @@ pub fn remove_tree(
                                         // 已经没了，当作成功
                                         progress.files_done.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    Err(e) => progress.record(FailedItem {
-                                        path: item,
-                                        error: e.to_string(),
-                                        is_dir: false,
-                                    }),
+                                    Err(e) => progress.record(FailedItem::from_io(item, &e, false)),
                                 }
                             }
                         }
@@ -225,11 +221,7 @@ pub fn remove_tree(
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                 progress.dirs_done.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(e) => progress.record(FailedItem {
-                                path: abs,
-                                error: e.to_string(),
-                                is_dir: true,
-                            }),
+                            Err(e) => progress.record(FailedItem::from_io(abs, &e, true)),
                         }
 
                         // 不论成败都要 mark_done —— 否则父目录会永远等下去，

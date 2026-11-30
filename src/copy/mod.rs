@@ -78,11 +78,7 @@ pub fn copy_tree(
         if let Err(e) = platform::create_dir(&dst) {
             // 已存在不算错（比如 dst_root 本来就有部分结构）
             if e.kind() != std::io::ErrorKind::AlreadyExists {
-                progress.record_failure(FailedItem {
-                    path: dst,
-                    error: e.to_string(),
-                    is_dir: true,
-                });
+                progress.record_failure(FailedItem::from_io(dst, &e, true));
                 return progress;
             }
         }
@@ -96,9 +92,8 @@ pub fn copy_tree(
         let dst = dst_root.join(&item.rel);
         if let Err(e) = platform::create_dir_symlink(&item.target, &dst) {
             progress.record_failure(FailedItem {
-                path: dst,
                 error: format!("重建符号链接失败: {e}"),
-                is_dir: false,
+                ..FailedItem::from_io(dst, &e, false)
             });
             return progress;
         }
@@ -163,11 +158,7 @@ pub fn copy_tree(
                                 progress.files_done.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(e) => {
-                                progress.record_failure(FailedItem {
-                                    path: src,
-                                    error: e.to_string(),
-                                    is_dir: false,
-                                });
+                                progress.record_failure(FailedItem::from_io(src, &e, false));
                                 break;
                             }
                         }
@@ -203,9 +194,8 @@ pub fn copy_tree(
                 let src = src_root.join(&files[follower].rel);
                 if let Err(e2) = platform::copy_file(&src, &follower_dst, files[follower].size) {
                     progress.record_failure(FailedItem {
-                        path: src,
                         error: format!("建硬链接失败({e})，退化复制也失败({e2})"),
-                        is_dir: false,
+                        ..FailedItem::from_io(src, &e2, false)
                     });
                     return progress;
                 }
@@ -231,6 +221,26 @@ pub fn cleanup_partial(partial: &Path) {
     // 这里用标准库的递归删除即可：是在清理我们自己刚建的东西，
     // 不值得为它启动并行删除引擎。
     let _ = std::fs::remove_dir_all(partial);
+}
+
+/// 清掉**以前**几次运行留下的临时目录（`.<name>.cshl-partial-<任意 pid>`）。
+///
+/// 临时目录名里带 pid，被强行结束的那次运行留下的残骸，下一次运行
+/// （pid 不同）的 [`cleanup_partial`] 是看不见的。只在台账确认「上次针对
+/// 同一个目标的迁移没走完」时调用 —— 那时这些残骸一定是没用的。
+pub fn cleanup_stale_partials(target: &Path) {
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return;
+    };
+    let prefix = format!(".{}.cshl-partial-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            cleanup_partial(&e.path());
+        }
+    }
 }
 
 /// 为一次迁移生成临时目录名。

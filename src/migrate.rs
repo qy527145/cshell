@@ -27,16 +27,17 @@
 //! 台账的 inflight 记录会被 `cshl list` 标出来。唯一不可逆窗口是
 //! 4 结束到 5 完成之间，只有亚毫秒级，且台账已记下 target。
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cli::{LinkType, MoveArgs, RestoreArgs};
-use crate::error::{human_bytes, Error, Result};
+use crate::error::{human_bytes, Error, FailedItem, Result};
 use crate::ledger::{self, Entry, State};
 use crate::plan::Plan;
 use crate::platform::{self, LinkKind};
-use crate::{copy, link, remove, safety, volume};
+use crate::{copy, link, prompt, remove, safety, volume};
 
 /// 一次迁移解析出来的全部意图。
 struct Job {
@@ -51,6 +52,11 @@ struct Job {
 
 /// `cshl move` 的实现。
 pub fn run_move(args: &MoveArgs) -> Result<()> {
+    // 上次针对同一对路径的迁移没走完？先接着把它做完，而不是撞上「目标非空」。
+    if try_resume(args)? {
+        return Ok(());
+    }
+
     let job = resolve_job(args)?;
 
     safety::enforce(&job.real_source, args.force)?;
@@ -92,7 +98,7 @@ pub fn run_move(args: &MoveArgs) -> Result<()> {
     ledger::begin(entry)?;
 
     // ---- 分流：先试 rename ----
-    let outcome = match platform::rename_no_replace(&job.real_source, &job.target) {
+    let outcome = match rename_with_lock_retry(&job.real_source, &job.target, args) {
         Ok(()) => {
             if args.verbose {
                 println!("同卷迁移：一次原子 rename 完成");
@@ -230,28 +236,40 @@ fn cross_volume_move(job: &Job, args: &MoveArgs, threads: &Threads) -> Result<Ou
     // 写临时目录而不是直接写 target：崩在中途时 target 不会留下一个
     // 看起来完整、实则残缺的目录。
     let partial = copy::partial_path(&job.target);
-    copy::cleanup_partial(&partial); // 清掉上次崩溃的残留
-
-    if let Err(e) = platform::create_dir(&partial) {
-        rollback_ledger(&job.source);
-        return Err(Error::io(&partial, e));
-    }
-
     let copy_start = Instant::now();
-    let progress = Arc::new(copy::Progress::new());
-    let reporter = spawn_progress_reporter(&plan, Arc::clone(&progress), args);
+    let mut attempt = 0;
+    loop {
+        copy::cleanup_partial(&partial); // 清掉上次崩溃 / 上一轮失败的残留
 
-    let progress = copy::copy_tree(&job.real_source, &partial, &plan, threads.copy, progress);
+        if let Err(e) = platform::create_dir(&partial) {
+            rollback_ledger(&job.source);
+            return Err(Error::io(&partial, e));
+        }
 
-    if let Some(r) = reporter {
-        r.finish();
-    }
+        let progress = Arc::new(copy::Progress::new());
+        let reporter = spawn_progress_reporter(&plan, Arc::clone(&progress), args);
 
-    if progress.is_aborted() {
+        let progress = copy::copy_tree(&job.real_source, &partial, &plan, threads.copy, progress);
+
+        if let Some(r) = reporter {
+            r.finish();
+        }
+
+        if !progress.is_aborted() {
+            break;
+        }
+
+        let failures = progress.take_failures();
+        // 有文件被别的程序锁着读不了：问用户要不要结束那些程序再来一遍。
+        // 半成品必须整个重来 —— 复制是「不覆盖」的，残留的文件会让重试撞上已存在。
+        attempt += 1;
+        if attempt < MAX_LOCK_RETRIES && resolve_locked(&failures, args, "复制") {
+            continue;
+        }
+
         // 复制失败：清掉半成品，源目录自始至终没被碰过
         copy::cleanup_partial(&partial);
         rollback_ledger(&job.source);
-        let failures = progress.take_failures();
         let reason = failures
             .first()
             .map(|f| format!("{}: {}", f.path.display(), f.error))
@@ -289,25 +307,9 @@ fn cross_volume_move(job: &Job, args: &MoveArgs, threads: &Threads) -> Result<Ou
         println!("数据已就位，开始清理源目录…");
     }
     let rm_start = Instant::now();
-    let rm_progress = remove::remove_tree(
-        &job.real_source,
-        &plan,
-        threads.remove,
-        Arc::new(remove::RemoveProgress::new()),
-    );
-
-    let rm_failures = rm_progress.take_failures();
-    if !rm_failures.is_empty() {
-        // 数据已经安全在 target 了，但源没清干净。
-        // 这不能回滚（回滚意味着删掉刚搬好的数据），只能如实报告。
-        // 台账保持 inflight，让 cshl list 把它标出来。
-        let total = plan.total_items();
-        return Err(Error::PartialFailure {
-            total,
-            failed: rm_failures.len(),
-            failures: rm_failures,
-        });
-    }
+    // 数据已经安全在 target 了；源没清干净的话不能回滚（回滚意味着删掉刚搬好
+    // 的数据），只能如实报告。台账保持 inflight —— 下次运行同一条命令会接着做完。
+    remove_source(&job.real_source, &plan, threads.remove, args)?;
 
     if args.verbose {
         println!("源目录已清理，耗时 {:.2?}", rm_start.elapsed());
@@ -319,6 +321,527 @@ fn cross_volume_move(job: &Job, args: &MoveArgs, threads: &Threads) -> Result<Ou
         files: plan.files.len() + plan.symlinks.len(),
         dirs: plan.dirs.len(),
     })
+}
+
+/// 同一处占用最多处理几轮。防止 `-y` 下遇到「杀了又被拉起来」的进程时死循环。
+const MAX_LOCK_RETRIES: usize = 5;
+
+/// 删除源目录（或续传时的残留），遇到被占用的文件就问用户怎么办，处理完接着删。
+fn remove_source(root: &Path, plan: &Plan, threads: usize, args: &MoveArgs) -> Result<()> {
+    let mut plan = Cow::Borrowed(plan);
+    let mut attempt = 0;
+    loop {
+        let rm = remove::remove_tree(
+            root,
+            &plan,
+            threads,
+            Arc::new(remove::RemoveProgress::new()),
+        );
+        let failures = rm.take_failures();
+        if failures.is_empty() {
+            return Ok(());
+        }
+
+        attempt += 1;
+        if attempt < MAX_LOCK_RETRIES && resolve_locked(&failures, args, "清理源目录") {
+            // 已经删掉的不必再管，重新扫一遍剩下的
+            if root.symlink_metadata().is_err() {
+                return Ok(());
+            }
+            plan = Cow::Owned(crate::plan::scan(root, threads)?);
+            continue;
+        }
+
+        return Err(Error::PartialFailure {
+            total: plan.total_items(),
+            failed: failures.len(),
+            failures,
+        });
+    }
+}
+
+/// 同卷迁移的那次 rename。Windows 上目录里只要有一个文件被别的程序打开着，
+/// 整个目录就改不了名（`ERROR_ACCESS_DENIED`），这时同样去找占用者问用户。
+fn rename_with_lock_retry(src: &Path, dst: &Path, args: &MoveArgs) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        let err = match platform::rename_no_replace(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        attempt += 1;
+        if !platform::may_be_locked(&err) || attempt >= MAX_LOCK_RETRIES {
+            return Err(err);
+        }
+        // 不知道是哪个文件被占着，抽一批文件交给 Restart Manager 去查
+        let candidates = crate::plan::scan(src, default_remove_threads())
+            .map(|plan| {
+                plan.files
+                    .iter()
+                    .take(2000)
+                    .map(|f| src.join(&f.rel))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let shown = [src.to_path_buf()];
+        if !ask_about_lockers(&shown, candidates, args, "迁移") {
+            return Err(err);
+        }
+    }
+}
+
+/// 失败里有「被别的程序占用」的项时，找出占用者并问用户怎么办。
+///
+/// 返回 `true` 表示占用多半已经解除（进程被结束了，或用户说已手动关闭），
+/// 调用方应当重试；`false` 表示放弃，调用方按原来的失败路径走。
+///
+/// 只有 Windows 会走到实质逻辑 —— 其他平台上打开着的文件照样能删能读，
+/// [`FailedItem::locked`] 恒为 `false`。
+fn resolve_locked(failures: &[FailedItem], args: &MoveArgs, phase: &str) -> bool {
+    let locked: Vec<PathBuf> = failures
+        .iter()
+        .filter(|f| f.locked)
+        .map(|f| f.path.clone())
+        .collect();
+    if locked.is_empty() {
+        return false;
+    }
+    // Restart Manager 只认文件；一次登记太多也慢，取前一部分足够定位占用者
+    let files = failures
+        .iter()
+        .filter(|f| f.locked && !f.is_dir)
+        .take(256)
+        .map(|f| f.path.clone())
+        .collect();
+    ask_about_lockers(&locked, files, args, phase)
+}
+
+/// 报告被占用的项、列出占用它们的程序，问用户是结束、重试还是放弃。
+///
+/// `shown` 是要展示给用户的被占用项；`candidates` 是交给 Restart Manager
+/// 查占用者的文件列表。返回值含义同 [`resolve_locked`]。
+fn ask_about_lockers(
+    shown: &[PathBuf],
+    candidates: Vec<PathBuf>,
+    args: &MoveArgs,
+    phase: &str,
+) -> bool {
+    eprintln!("\n⚠️  {phase}时有 {} 项被其他程序占用：", shown.len());
+    for p in shown.iter().take(5) {
+        eprintln!("    {}", p.display());
+    }
+    if shown.len() > 5 {
+        eprintln!("    ... 另有 {} 项", shown.len() - 5);
+    }
+
+    let lockers = platform::find_lockers(&candidates).unwrap_or_default();
+    let killable: Vec<&platform::Locker> = lockers.iter().filter(|l| l.killable()).collect();
+
+    if !lockers.is_empty() {
+        eprintln!("\n  占用它们的程序：");
+        for l in &lockers {
+            let note = match l.kind {
+                platform::LockerKind::System => "（系统进程 / 服务，不会替你结束）",
+                platform::LockerKind::Explorer => "（资源管理器，结束后会自动重启）",
+                platform::LockerKind::App => "",
+            };
+            eprintln!("    - {}（PID {}）{note}", l.name, l.pid);
+        }
+    } else {
+        eprintln!(
+            "\n  没能查出是哪个程序占用 —— 可能是某个终端或资源管理器窗口正停留在这个目录里。"
+        );
+    }
+
+    let choice = if killable.is_empty() {
+        if args.yes {
+            // -y 只授权「结束进程」；没有可结束的进程时，盲目重试没有意义
+            None
+        } else {
+            prompt::choose(
+                "请关闭相关程序后选择：",
+                &[('r', "已关闭，重试"), ('q', "退出")],
+                'r',
+            )
+        }
+    } else if args.yes {
+        eprintln!("  （已指定 --yes，自动结束这些程序）");
+        Some('k')
+    } else {
+        prompt::choose(
+            "要怎么处理？",
+            &[
+                ('k', "结束这些程序并继续"),
+                ('r', "我已手动关闭，重试"),
+                ('q', "退出"),
+            ],
+            'k',
+        )
+    };
+
+    match choice {
+        Some('k') => {
+            for l in killable {
+                match platform::kill_locker(l) {
+                    Ok(()) => eprintln!("  已结束 {}（PID {}）", l.name, l.pid),
+                    Err(e) => eprintln!("  结束 {}（PID {}）失败：{e}", l.name, l.pid),
+                }
+            }
+            true
+        }
+        Some('r') => true,
+        _ => {
+            if !prompt::interactive() && !args.yes && !killable.is_empty() {
+                eprintln!("  （非交互环境不会替你结束程序；加 -y 可自动结束）");
+            }
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 续传
+// ---------------------------------------------------------------------------
+
+/// 如果台账里有一条同一对路径、没走完的迁移，就接着把它做完。
+///
+/// 返回 `true` 表示已经处理（续传完成或预演完毕），调用方直接结束；
+/// `false` 表示没什么可续的，走正常迁移流程。
+///
+/// 判定依据是阶段顺序本身：target 只会经由「partial → target」这一次原子 rename
+/// 出现，所以**台账是 inflight 且 target 已存在，就说明数据已完整就位**，
+/// 剩下的只是清理源处的残留、建链接。target 不存在则说明断在复制阶段，
+/// 源目录完好，重新迁移即可。
+fn try_resume(args: &MoveArgs) -> Result<bool> {
+    let source = link::canonical_key(&args.source).map_err(|e| Error::io(&args.source, e))?;
+    let target = link::canonical_key(&args.target).map_err(|e| Error::io(&args.target, e))?;
+
+    let Some(entry) = ledger::find(&source)? else {
+        return Ok(false);
+    };
+    if entry.state != State::Inflight {
+        return Ok(false);
+    }
+
+    if entry.target != target {
+        if entry.target.symlink_metadata().is_ok() {
+            // 数据可能已经大半在旧目标那里了，这时把源处的残留搬去别处只会让数据散成两半
+            return Err(Error::invalid(
+                &source,
+                format!(
+                    "上次把它迁往 {} 的操作没有完成，数据可能已经在那里了。\
+                     请用原来的目标重新运行以续传：cshl {} {}",
+                    entry.target.display(),
+                    source.display(),
+                    entry.target.display()
+                ),
+            ));
+        }
+        // 旧目标根本没出现过：上次断在复制阶段，源完好，按新目标正常迁移
+        copy::cleanup_stale_partials(&entry.target);
+        return Ok(false);
+    }
+
+    // 上次断在复制阶段（或者用户事先 mkdir 了一个空目标）：源完好，从头来过。
+    // 被强行结束的那次运行留下的临时目录名里带着旧 pid，正常流程看不见，这里顺手清掉。
+    let target_empty = std::fs::read_dir(&target)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(false);
+    if target.symlink_metadata().is_err() || target_empty {
+        copy::cleanup_stale_partials(&target);
+        if args.verbose {
+            println!("上次的迁移断在复制阶段，源目录完好，重新开始");
+        }
+        return Ok(false);
+    }
+
+    if !target.is_dir() {
+        return Err(Error::invalid(&target, "目标已存在且不是目录"));
+    }
+
+    resume(&entry, args)?;
+    Ok(true)
+}
+
+/// 源处残留与目标的比对结果。
+struct Leftovers {
+    /// 残留所在的真实目录；`None` 表示源处已经没有残留
+    root: Option<PathBuf>,
+    plan: Plan,
+    /// 目标里没有、或内容对不上的文件（`plan.files` 的下标）
+    changed_files: Vec<usize>,
+    /// 目标里缺失的符号链接（`plan.symlinks` 的下标）
+    missing_symlinks: Vec<usize>,
+    /// 目标里缺失的目录
+    missing_dirs: Vec<PathBuf>,
+}
+
+fn resume(entry: &ledger::Entry, args: &MoveArgs) -> Result<()> {
+    let threads = Threads::resolve(args);
+    let source = &entry.source;
+    let target = &entry.target;
+    let started = Instant::now();
+
+    let source_link = link::kind_of(source).map_err(|e| Error::io(source, e))?;
+
+    // 残留在哪？source 当初就是链接的话，被搬走的是它指向的真实目录
+    let leftover_root = match (&entry.original_real_path, source_link) {
+        (Some(real), _) => Some(real.clone()),
+        // source 已经是链接了 —— 上次连链接都建好了，只差台账没标完成
+        (None, Some(_)) => None,
+        (None, None) => Some(source.clone()),
+    }
+    .filter(|p| {
+        p.symlink_metadata()
+            .map(|md| md.is_dir() && !md.file_type().is_symlink())
+            .unwrap_or(false)
+            && link::kind_of(p).ok().flatten().is_none()
+    });
+
+    if entry.original_real_path.is_none() && source_link.is_some() {
+        let points_to = link::canonicalize(source).ok();
+        let target_real = link::canonicalize(target).ok();
+        if points_to.is_none() || points_to != target_real {
+            return Err(Error::invalid(
+                source,
+                format!(
+                    "上次迁移没有完成，但这里现在是一个指向别处的链接（而不是 {}）。请手动确认数据在哪一头。",
+                    target.display()
+                ),
+            ));
+        }
+    }
+
+    let leftovers = match leftover_root {
+        Some(root) => {
+            let plan = crate::plan::scan(&root, threads.copy)?;
+            diff_leftovers(root, plan, target)
+        }
+        None => Leftovers {
+            root: None,
+            plan: Plan::default(),
+            changed_files: Vec::new(),
+            missing_symlinks: Vec::new(),
+            missing_dirs: Vec::new(),
+        },
+    };
+
+    // ---- 告诉用户发生了什么，确认后再动手 ----
+    println!(
+        "检测到上次 {} → {} 的迁移没有完成，数据已位于目标目录。",
+        source.display(),
+        target.display()
+    );
+    let mut steps = Vec::new();
+    if let Some(root) = &leftovers.root {
+        println!(
+            "  源处还残留 {} 个文件、{} 个目录（{}）—— 多半是当时被占用、没能删掉的。",
+            leftovers.plan.files.len() + leftovers.plan.symlinks.len(),
+            leftovers.plan.dirs.len() + 1,
+            root.display()
+        );
+        let n_changed = leftovers.changed_files.len() + leftovers.missing_symlinks.len();
+        if n_changed > 0 {
+            println!(
+                "  ⚠️  其中 {n_changed} 个文件在目标里没有或内容不同（中断后可能被程序改写过），\
+                 将以源处的版本为准覆盖到目标："
+            );
+            for &i in leftovers.changed_files.iter().take(5) {
+                println!("      {}", leftovers.plan.files[i].rel.display());
+            }
+            if leftovers.changed_files.len() > 5 {
+                println!("      ... 另有 {} 个", leftovers.changed_files.len() - 5);
+            }
+            steps.push("把残留同步到目标");
+        }
+        steps.push("清理源处残留");
+    }
+    if !args.no_link {
+        steps.push("在原处建立链接");
+    }
+    steps.push("标记迁移完成");
+    println!("  继续将：{}", steps.join(" → "));
+
+    if args.dry_run {
+        println!("\n预演模式 —— 没有做任何改动");
+        return Ok(());
+    }
+
+    if !args.yes {
+        match prompt::confirm("是否继续完成这次迁移？", true) {
+            Some(true) => {}
+            Some(false) => return Err(Error::Cancelled("没有做任何改动".to_string())),
+            None => {
+                return Err(Error::Cancelled(
+                    "上次的迁移没有完成，需要确认后才能续传。非交互环境请加 -y".to_string(),
+                ))
+            }
+        }
+    }
+
+    // ---- 同步 → 清理 → 建链接 ----
+    if let Some(root) = &leftovers.root {
+        sync_leftovers(root, &leftovers, target, args)?;
+        remove_source(root, &leftovers.plan, threads.remove, args)?;
+    }
+
+    let job = Job {
+        source: source.clone(),
+        real_source: leftovers
+            .root
+            .clone()
+            .unwrap_or_else(|| entry.original_real_path.clone().unwrap_or(source.clone())),
+        source_was_link: if entry.original_real_path.is_some() {
+            source_link
+        } else {
+            None
+        },
+        target: target.clone(),
+    };
+
+    let link_kind = if args.no_link {
+        None
+    } else if entry.original_real_path.is_none() && source_link.is_some() {
+        // 链接上次就建好了
+        source_link
+    } else {
+        Some(place_link(&job, args.link_type)?)
+    };
+
+    // 统计一下目标里的全貌，台账里好看
+    let stats = crate::plan::scan(target, threads.copy).ok();
+    let outcome = Outcome {
+        same_volume: false,
+        bytes: stats.as_ref().map_or(0, |p| p.total_bytes),
+        files: stats
+            .as_ref()
+            .map_or(0, |p| p.files.len() + p.symlinks.len()),
+        dirs: stats.as_ref().map_or(0, |p| p.dirs.len()),
+    };
+
+    ledger::complete(source, |e| {
+        e.bytes = outcome.bytes;
+        e.files = outcome.files;
+        e.dirs = outcome.dirs;
+        e.same_volume = false;
+        e.link_kind = link_kind
+            .map(|k| k.to_string())
+            .unwrap_or_else(|| "none".to_string());
+    })?;
+
+    report_success(&job, &outcome, link_kind, started, args);
+    Ok(())
+}
+
+/// 逐项比对源处残留与目标。
+///
+/// 「一致」= 目标里同一相对路径上有个普通文件，大小与修改时间都相同。
+/// 复制时保留了 mtime，所以没被动过的残留一定对得上；对不上的宁可多复制一遍
+/// （比如目标文件系统时间精度更粗），也不能漏掉中断后被程序改写过的内容。
+fn diff_leftovers(root: PathBuf, plan: Plan, target: &Path) -> Leftovers {
+    let mut changed_files = Vec::new();
+    for (i, f) in plan.files.iter().enumerate() {
+        let same = match (
+            root.join(&f.rel).symlink_metadata(),
+            target.join(&f.rel).symlink_metadata(),
+        ) {
+            (Ok(s), Ok(t)) => {
+                t.is_file()
+                    && s.len() == t.len()
+                    && matches!((s.modified(), t.modified()), (Ok(a), Ok(b)) if a == b)
+            }
+            _ => false,
+        };
+        if !same {
+            changed_files.push(i);
+        }
+    }
+
+    let missing_symlinks = plan
+        .symlinks
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| target.join(&l.rel).symlink_metadata().is_err())
+        .map(|(i, _)| i)
+        .collect();
+
+    let missing_dirs = plan
+        .dirs
+        .iter()
+        .filter(|d| !target.join(d).is_dir())
+        .cloned()
+        .collect();
+
+    Leftovers {
+        root: Some(root),
+        plan,
+        changed_files,
+        missing_symlinks,
+        missing_dirs,
+    }
+}
+
+/// 把「目标里没有或内容不同」的残留同步过去，以源处版本为准。
+///
+/// 每个文件先复制到同目录的临时名再 rename 覆盖 —— 中途失败时目标里的旧版本
+/// 还完整在，不会留下写了一半的文件。
+fn sync_leftovers(root: &Path, lo: &Leftovers, target: &Path, args: &MoveArgs) -> Result<()> {
+    for d in &lo.missing_dirs {
+        let dst = target.join(d);
+        std::fs::create_dir_all(&dst).map_err(|e| Error::io(&dst, e))?;
+    }
+
+    for &i in &lo.changed_files {
+        let f = &lo.plan.files[i];
+        let src = root.join(&f.rel);
+        let dst = target.join(&f.rel);
+        if dst.is_dir() {
+            return Err(Error::invalid(
+                &dst,
+                format!(
+                    "源处残留的 {} 是文件，目标里同名的却是目录，无法自动合并",
+                    src.display()
+                ),
+            ));
+        }
+        let name = dst
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = dst.with_file_name(format!(".{name}.cshl-sync-{}", std::process::id()));
+
+        let mut attempt = 0;
+        loop {
+            let _ = std::fs::remove_file(&tmp);
+            match platform::copy_file(&src, &tmp, f.size) {
+                Ok(()) => break,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    let failure = FailedItem::from_io(src.clone(), &e, false);
+                    attempt += 1;
+                    if attempt < MAX_LOCK_RETRIES
+                        && resolve_locked(std::slice::from_ref(&failure), args, "同步残留")
+                    {
+                        continue;
+                    }
+                    return Err(Error::io(&src, e));
+                }
+            }
+        }
+        // std::fs::rename 对文件是覆盖语义（Windows 上带 MOVEFILE_REPLACE_EXISTING）
+        std::fs::rename(&tmp, &dst).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Error::io(&dst, e)
+        })?;
+    }
+
+    for &i in &lo.missing_symlinks {
+        let l = &lo.plan.symlinks[i];
+        let dst = target.join(&l.rel);
+        platform::create_dir_symlink(&l.target, &dst).map_err(|e| Error::io(&dst, e))?;
+    }
+
+    Ok(())
 }
 
 /// 在源位置留下链接。
