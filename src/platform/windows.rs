@@ -776,8 +776,10 @@ pub fn read_link_target(path: &Path) -> io::Result<std::path::PathBuf> {
     }
 
     let wide: Vec<u16> = buf[start..end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     let mut s = OsString::from_wide(&wide);
 
